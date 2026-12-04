@@ -35,6 +35,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
     encoded = _json(receipt)
     receipt = json.loads(encoded)
     sid, route = receipt['session_id'], receipt['route']
+    parent = receipt.get('parent_session_id')
     from ..conversation._store.local import POLICY_PREFIX
     key = POLICY_PREFIX + sid
     def write(conn):
@@ -45,6 +46,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
                 saved = json.loads(old[0])
                 same = all(saved[k] == receipt[k] for k in (
                     'profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
+                same = same and saved.get('parent_session_id') == parent
                 same = same and same_create_retry(saved['policy'], receipt['policy']['request_json'], request)
             except (ValueError, TypeError, KeyError) as exc:
                 raise AuthorityRefusal('storage_unavailable') from exc
@@ -75,12 +77,18 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         # creates with the policy label gui.
         created = created_source or None
         from ..conversation._store.sessions import _own_profile_name
+        if parent is not None and conn.execute('SELECT 1 FROM sessions WHERE id=?', (parent,)).fetchone() is None:
+            raise AuthorityRefusal('not_found')
+        # Mark an independent branch even if the parent later ends by compression. Its
+        # messages must never become this child's compression history (or vice versa).
+        model_config = _json({'_branched_from': parent}) if parent is not None else None
         conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
-            model,cwd,profile_name,origin_json,started_at,project_id) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?)
+            model,cwd,profile_name,origin_json,started_at,project_id,parent_session_id,model_config)
+            VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING''',
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
-             _json(entry['origin']), started, _row_project_id(policy)))
+             _json(entry['origin']), started, _row_project_id(policy), parent, model_config))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
@@ -149,7 +157,7 @@ def binding_record(receipt):
             profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
             session_id=SessionId(receipt['session_id']), route=receipt['route'], entry=receipt['entry'],
             policy=receipt['policy'], lineage=tuple(SessionId(sid) for sid in lineage),
-            legacy_session_id=receipt.get('legacy_session_id'))
+            legacy_session_id=receipt.get('legacy_session_id'), parent_session_id=receipt.get('parent_session_id'))
     except (AttributeError, TypeError, KeyError) as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
 
@@ -159,6 +167,8 @@ def receipt_of(binding):
     receipt = {'profile_id': binding.profile_id, 'principal_id': binding.principal_id,
                'request_id': binding.request_id, 'session_id': binding.session_id, 'route': binding.route,
                'entry': dict(binding.entry), 'policy': dict(binding.policy)}
+    if binding.parent_session_id is not None:
+        receipt['parent_session_id'] = binding.parent_session_id
     if binding.legacy_session_id is not None:
         receipt['legacy_session_id'] = binding.legacy_session_id
     if binding.lineage != (binding.session_id,):
