@@ -268,7 +268,8 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
-        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None)
+        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None,
+        parent_session_id=receipt.get('parent_session_id'))
     if on_create is not None:
         on_create.hold()
     try:
@@ -307,13 +308,14 @@ def staged_creation_follows(authority, actor, request_id):
 
 
 def stage_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None, skills_prompt=None,
-                        client_local=False, desktop_local=False):
+                        client_local=False, desktop_local=False, parent_session_id=None):
     """Everything before the creation commit: the existing session's ref on an exact retry, else the
     receipt ``commit_local_session`` writes (the async RPC commits it off the owner loop).
     ``client_local``: the gateway's own proof that the client is on this host (its connection redeemed a
     ticket minted over the private control socket), never a value the client sends. ``desktop_local``:
     that client is also the Desktop app (``process_identity.local_desktop_client``); a Desktop chat
-    records it so its turns run as work for the local Desktop (``session_policy.local_desktop_turn``)."""
+    records it so its turns run as work for the local Desktop (``session_policy.local_desktop_turn``).
+    ``parent_session_id`` is owner-authorized lineage, never a field in client params."""
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
     if 'session:create' not in actor.capabilities:
@@ -374,7 +376,8 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
         saved = store.bindings.receipt(sid)
         original = restore_policy(saved.policy)
         from session_rules.local_create import same_create_retry
-        if not same_create_retry(saved.policy, policy.request_json, params):
+        if (saved.parent_session_id != parent_session_id
+                or not same_create_retry(saved.policy, policy.request_json, params)):
             raise AuthorityRefusal('invalid_params', field='request_id',
                                    detail='a resumed request_id must carry the same frozen request')
         import hmac
@@ -414,6 +417,8 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     staged = stage_session_prefill(authority, policy, {
         'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
         'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy)})
+    if parent_session_id is not None:
+        staged['parent_session_id'] = parent_session_id
     # Owner memory, never stored: an overlapping create's commit judges this request's own map by the
     # winner's committed rules, as a sequential retry is.
     staged.client_request = client_request

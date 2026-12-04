@@ -7,6 +7,7 @@ Validation order: the client-request and encoding checks precede the epoch; the 
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 
 import pytest
@@ -159,6 +160,24 @@ def test_exact_duplicate_replays_the_stored_receipt(backend, scope_a):
     first = store_a.bindings.reserve(epoch=epoch, binding=binding, owner=None)
     again = store_a.bindings.reserve(epoch=epoch, binding=binding, owner=None)
     assert (again.binding, again.created) == (first.binding, False)
+
+
+def test_empty_child_reservation_fences_parent_identity(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = begin(store)
+    parent_id = SessionId('parent')
+    child = replace(make_binding(), parent_session_id=parent_id)
+    assert_refusal(lambda: store.bindings.reserve(epoch=epoch, binding=child, owner=None), 'not_found')
+    assert store.sessions.get(child.session_id) is None
+
+    store.sessions.create(NewSession(session_id=parent_id, source='cli'))
+    assert store.bindings.reserve(epoch=epoch, binding=child, owner=None).created
+    assert store.bindings.receipt(child.session_id).parent_session_id == parent_id
+    assert store.sessions.get(child.session_id).parent_session_id == parent_id
+    assert store.lineage.is_fork_child(child.session_id)
+    assert not store.bindings.reserve(epoch=epoch, binding=child, owner=None).created
+    assert_refusal(lambda: store.bindings.reserve(epoch=epoch, binding=replace(child, parent_session_id=None),
+                                                   owner=None), 'invalid_params')
 
 
 def test_identity_or_request_mismatch_under_the_same_id_is_invalid_params(backend, scope_a):
