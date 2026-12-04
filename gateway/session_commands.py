@@ -161,10 +161,14 @@ def command_verdict(name, arg=''):
     return 'refused'
 
 
-def _parse(params, dispatch):
+def _parse(params, dispatch, *, allow_invocation=False):
     allowed = {'session_id', 'profile', 'name', 'arg'} if dispatch else {'session_id', 'profile', 'command', 'ask_owner'}
+    if allow_invocation:
+        allowed.add('invocation_id')
     if (set(params) - allowed or any(not isinstance(v, str) for v in params.values())):
         raise AuthorityRefusal('invalid_params')
+    if 'invocation_id' in params and not 1 <= len(params['invocation_id']) <= 256:
+        raise AuthorityRefusal('invalid_params', field='invocation_id')
     text = params.get('name', '') if dispatch else params.get('command', '')
     parts = text.strip().lstrip('/').split(None, 1)
     if not parts or (dispatch and len(parts) != 1):
@@ -215,12 +219,13 @@ def _runner_command(name):
     return ('plugin', registered) if registered else None
 
 
-async def _run_runner_command(runner, live, name, arg, kind, shell):
+async def _run_runner_command(connection, ref, live, name, arg, kind, shell, *, invocation_id):
     """The messaging gateway's own quick-command / plugin-command dispatch for this session
     (``run_inbound_hooks``): the operator's slash access policy, the 30 s sanitized-env exec with
     redacted output, the plugin handler under this session's env scope."""
     from agent.i18n import t
     from gateway.platforms.base import MessageEvent
+    runner = connection.authority.runner
     if kind == 'exec':
         if not shell:
             return t('gateway.quick_command.no_command', command=name)
@@ -246,8 +251,13 @@ async def _run_runner_command(runner, live, name, arg, kind, shell):
     # the handler starts records this session as its parent.
     entry = await asyncio.to_thread(runner.session_store.lookup_by_session_key, live.route)
     try:
+        from gateway.session_command_child import command_child
         # The argument as typed, like main's CLI: no messaging dash repair.
-        return await runner._hm_run_plugin_handler(handler, event, live.source, entry, args=arg)
+        with command_child(connection, ref, shell, invocation_id) as create_child:
+            return await runner._hm_run_plugin_handler(handler, event, live.source, entry, args=arg,
+                                                       create_empty_child=create_child)
+    except AuthorityRefusal:
+        raise  # Owner operation refusals retain their structured wire reason.
     except Exception as e:  # main's CLI printed it; messaging (run_inbound_hooks) still only logs it
         logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return t('cli.plugin.command_error', error=str(e) or type(e).__name__)
@@ -465,7 +475,7 @@ def _ask_owner(params):
 async def execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
-    name, arg = _parse(params, dispatch)
+    name, arg = _parse(params, dispatch, allow_invocation=True)
     from hermes_cli.commands import resolve_command
     from hermes_cli.profiles import profile_matches_home
     home = Path(authority.profile_id)
@@ -518,7 +528,8 @@ async def execute_command(connection, ref, params, *, dispatch=False):
         from gateway.plugin_command_choice import viewer_choices
         with (_profile_runtime_scope(home), _session_workspace(authority.runner, live.source),
               viewer_choices(live, ref.session_id, _ask_owner(params))):
-            output = await _run_runner_command(authority.runner, live, name, arg, *runner_command)
+            output = await _run_runner_command(connection, ref, live, name, arg, *runner_command,
+                                               invocation_id=params.get('invocation_id'))
         return {'type': 'exec', 'output': _text(output)}
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them

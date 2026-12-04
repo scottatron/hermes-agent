@@ -287,6 +287,7 @@ class CommandDispatchParams(Params):
     arg: str | None = None
     session_id: str | None = None
     profile: str | None = None
+    invocation_id: str | None = None  # Canonical plugin child creation replay, scoped to caller/session/command.
 
 
 class CommandDispatchResult(Result):
@@ -313,6 +314,7 @@ class SlashExecParams(Params):
     profile: str | None = None
     # Opaque viewer token echoed as ``owner`` on the clarify requests the command's ``ctx.ask_choice`` sends.
     ask_owner: str | None = None
+    invocation_id: str | None = None  # Same identity as a retry through command.dispatch.
 
 
 class SlashExecResult(Result):
