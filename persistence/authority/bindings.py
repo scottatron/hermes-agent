@@ -128,10 +128,16 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
+    # A new route branching without history, not a segment of the parent's route lineage.
+    parent_session_id: Optional[SessionId] = None
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))
         _require_text(self, ("legacy_session_id",), optional=True)
+        _require_text(self, ("parent_session_id",), optional=True)
+        if self.parent_session_id is not None and (self.parent_session_id == self.session_id
+                or self.legacy_session_id is not None or self.lineage is not None):
+            raise ValueError("NewSessionBinding.parent_session_id requires a distinct parent and a fresh route")
         if self.created_source is not None and not isinstance(self.created_source, str):
             raise ValueError("NewSessionBinding.created_source must be a string or None")
         source = self.policy.get("source")
@@ -169,6 +175,7 @@ class SessionBinding:
     policy: Mapping[str, JsonValue]
     lineage: tuple[SessionId, ...]
     legacy_session_id: Optional[str] = None
+    parent_session_id: Optional[SessionId] = None
 
     @property
     def current_target(self) -> SessionId:
@@ -262,6 +269,9 @@ class SessionBindingRepository(Protocol):
         """Reserve the row, the route and the receipt in one write.
 
         Before the write: ``client_request`` None while ``policy['client_env_json']`` is set is ``invalid_params``; the receipt is encoded (an unencodable one is ``invalid_params``). In the write, in order: epoch; a stored receipt replays when profile, principal, request, session and route are equal and the request is the same create retry (``request_json`` as the client sent it and ``client_request``'s ``client_env`` under the frozen rules), else ``invalid_params`` (an undecodable stored receipt is ``storage_unavailable``); a retired id is ``not_found``; an existing row is ``storage_unavailable`` (not on the legacy arm); the route held in the routing index is ``admission_conflict``; the legacy arm binds the old row (``legacy_session_id`` must equal the id, the row must be unrouted legacy history of this profile (a local surface's, or a client app's under ``owner``) whose stamp the principal owns under ``owner``, not imported by another owner, without a compression child, idle, without a live turn lease, not yet bound; a client app's row is relabelled ``desktop``); then the row (inserted if absent, ``created_source`` stamped), the routing entry and the receipt. ``created`` is True only when this call inserted the receipt.
+        An owner-authorized ``parent_session_id`` participates in replay identity. A fresh branch requires
+        the parent row in this store (``not_found`` otherwise) and is inserted with the native branch marker
+        and parent ID, without changing the parent's route or copying its messages.
         """
         ...
 

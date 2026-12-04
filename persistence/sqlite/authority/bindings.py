@@ -34,7 +34,7 @@ __all__ = ["SQLiteSessionBindingRepository"]
 
 
 def _new_receipt(binding: NewSessionBinding) -> dict:
-    """The receipt dict the reservation stores (``lineage`` and ``legacy_session_id`` only when set)."""
+    """The receipt dict the reservation stores (optional lineage fields only when set)."""
     receipt = {"profile_id": binding.profile_id, "principal_id": binding.principal_id, "request_id": binding.request_id,
                "session_id": binding.session_id, "route": binding.route, "entry": dict(binding.entry),
                "policy": dict(binding.policy)}
@@ -42,6 +42,8 @@ def _new_receipt(binding: NewSessionBinding) -> dict:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage is not None:
         receipt["lineage"] = list(binding.lineage)
+    if binding.parent_session_id is not None:
+        receipt["parent_session_id"] = binding.parent_session_id
     return receipt
 
 
