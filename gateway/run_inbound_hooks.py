@@ -373,7 +373,8 @@ class GatewayInboundHooksMixin:
         return False, None, command
 
     async def _hm_run_plugin_handler(
-        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None
+        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None,
+        *, create_empty_child=None,
     ) -> Optional[str]:
         """Run a resolved plugin command handler for *source* → its reply text or None; raises what
         the handler raises (``gateway/session_commands.py`` resolves the exact registered name).
@@ -403,7 +404,7 @@ class GatewayInboundHooksMixin:
         call = functools.partial(
             invoke_plugin_command, plugin_handler, user_args, source=source,
             session_id=_plugin_context.session_id or "", session_key=session_key,
-            platform=source.platform.value,
+            platform=source.platform.value, create_empty_child=create_empty_child,
             # The chat's live agent, if any, backs a handler's side_question_token.
             session_agent=self._resident_agent_for(
                 running_key(self, session_key, _plugin_context.session_id)) if session_key else None)

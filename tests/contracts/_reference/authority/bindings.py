@@ -99,7 +99,8 @@ def _to_binding(stored: Any) -> SessionBinding:
         return SessionBinding(
             profile_id=receipt["profile_id"], principal_id=receipt["principal_id"], request_id=receipt["request_id"],
             session_id=SessionId(receipt["session_id"]), route=receipt["route"], entry=receipt["entry"], policy=receipt["policy"],
-            lineage=tuple(SessionId(sid) for sid in lineage), legacy_session_id=receipt.get("legacy_session_id"))
+            lineage=tuple(SessionId(sid) for sid in lineage), legacy_session_id=receipt.get("legacy_session_id"),
+            parent_session_id=receipt.get("parent_session_id"))
     except (TypeError, ValueError, KeyError) as exc:
         raise AuthorityRefusal("storage_unavailable") from exc
 
@@ -109,6 +110,8 @@ def _receipt_of(binding: SessionBinding) -> dict[str, Any]:
     receipt: dict[str, Any] = {
         "profile_id": binding.profile_id, "principal_id": binding.principal_id, "request_id": binding.request_id,
         "session_id": binding.session_id, "route": binding.route, "entry": dict(binding.entry), "policy": dict(binding.policy)}
+    if binding.parent_session_id is not None:
+        receipt["parent_session_id"] = binding.parent_session_id
     if binding.legacy_session_id is not None:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage != (binding.session_id,):
@@ -121,6 +124,8 @@ def _new_receipt(binding: NewSessionBinding) -> dict[str, Any]:
         "profile_id": binding.profile_id, "principal_id": binding.principal_id, "request_id": binding.request_id,
         "session_id": binding.session_id, "route": binding.route, "entry": copy.deepcopy(dict(binding.entry)),
         "policy": copy.deepcopy(dict(binding.policy))}
+    if binding.parent_session_id is not None:
+        receipt["parent_session_id"] = binding.parent_session_id
     if binding.legacy_session_id is not None:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage is not None:
@@ -215,7 +220,11 @@ def _reserved_row(handle: Any, binding: NewSessionBinding, receipt: dict[str, An
         chat_id = _bound_id(entry["origin"]["chat_id"], 6)
     except sqlite3.ProgrammingError as exc:
         raise PermanentStoreError(str(exc)) from exc
-    row = blank_session_row(receipt["session_id"], lineage_kind=SessionLineageKind.NONE, model_config={})
+    parent = receipt.get("parent_session_id")
+    row = blank_session_row(receipt["session_id"],
+                            lineage_kind=SessionLineageKind.BRANCH if parent else SessionLineageKind.NONE,
+                            model_config={"_branched_from": parent} if parent else {})
+    row["parent_session_id"] = parent
     row.update(source=policy["source"], created_source=binding.created_source or None, user_id=receipt["principal_id"],
                session_key=receipt["route"], chat_id=chat_id, chat_type="dm", model=policy["model"], cwd=_row_cwd(policy),
                profile_name=handle.owner_profile, origin=copy.deepcopy(entry["origin"]),
@@ -277,6 +286,7 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
                 try:
                     saved = decode(old)
                     same = all(saved[k] == receipt[k] for k in _IDENTITY)
+                    same = same and saved.get("parent_session_id") == receipt.get("parent_session_id")
                     same = same and same_create_retry(saved["policy"], receipt["policy"]["request_json"], request)
                 except (ValueError, TypeError, KeyError) as exc:
                     raise AuthorityRefusal("storage_unavailable") from exc
@@ -292,6 +302,8 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
                 raise AuthorityRefusal("admission_conflict")
             if "legacy_session_id" in receipt:
                 _bind_legacy_target(self._backend, self._backend.scope, staged.authority, staged.scope, receipt, owner)
+            if (parent := receipt.get("parent_session_id")) is not None and parent not in sessions:
+                raise AuthorityRefusal("not_found")
             if sid not in sessions:
                 sessions[sid] = _reserved_row(self._backend, binding, receipt)
             state.failpoints.hit(BETWEEN_SESSION_AND_ROUTE)
