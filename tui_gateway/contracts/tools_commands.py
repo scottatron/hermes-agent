@@ -288,6 +288,7 @@ class CommandDispatchParams(Params):
     arg: str | None = None
     session_id: str | None = None
     profile: str | None = None
+    invocation_id: str | None = None  # Canonical plugin child creation replay, scoped to caller/session/command.
 
 
 class CommandDispatchResult(Result):
@@ -319,6 +320,7 @@ class SlashExecParams(Params):
     # admission. Any other command, or what prompt.submit would refuse, is ``invalid_params``; never
     # the staged queue. Non-media files ride ``command`` as ``@file:`` refs.
     attachments: list[SideAttachment] | None = None
+    invocation_id: str | None = None  # Same identity as a retry through command.dispatch.
 
 
 class SlashExecResult(Result):

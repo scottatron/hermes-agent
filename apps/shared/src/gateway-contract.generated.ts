@@ -4248,6 +4248,7 @@ export interface CommandDispatchParams {
   arg?: string | null
   session_id?: string | null
   profile?: string | null
+  invocation_id?: string | null
 }
 /** One structured directive: ``exec``/``plugin`` carry ``output``; ``alias`` a ``target``; ``send``/``prefill``/``skill`` a ``message`` (UIs render ``display``, never ``message``). */
 export interface CommandDispatchResult {
@@ -4268,6 +4269,7 @@ export interface SlashExecParams {
   profile?: string | null
   ask_owner?: string | null
   attachments?: SideAttachment[] | null
+  invocation_id?: string | null
 }
 /** Plain worker/plugin text in ``output`` (+ ``warning``), or — when the command was rerouted to ``command.dispatch`` — that method's directive fields with ``type`` set. */
 export interface SlashExecResult {

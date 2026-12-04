@@ -13459,6 +13459,18 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Invocation Id"
           }
         },
         "required": [
@@ -47601,6 +47613,18 @@
             ],
             "default": null,
             "title": "Attachments"
+          },
+          "invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Invocation Id"
           }
         },
         "required": [
