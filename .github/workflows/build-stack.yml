@@ -198,11 +198,14 @@ jobs:
           tags=(-t "$IMAGE:$SHA" -t "$IMAGE:$SHORT")
           [ -n "$STACK_TAG" ] && tags+=(-t "$IMAGE:$STACK_TAG")
           docker buildx imagetools create "${tags[@]}" $(printf "$IMAGE@sha256:%s " *)
-          docker buildx imagetools inspect "$IMAGE:$SHA"
+          # Inspect once into a file: piping it to head under pipefail fails
+          # the step with SIGPIPE after the manifest is already published.
+          docker buildx imagetools inspect "$IMAGE:$SHA" > "$RUNNER_TEMP/inspect.txt"
+          cat "$RUNNER_TEMP/inspect.txt"
           {
             echo "Pushed \`$IMAGE:$SHORT\`${STACK_TAG:+ and \`$IMAGE:$STACK_TAG\`}"
             echo
             echo '```'
-            docker buildx imagetools inspect "$IMAGE:$SHA" | head -20
+            sed -n '1,4p' "$RUNNER_TEMP/inspect.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
