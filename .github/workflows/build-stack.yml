@@ -1,12 +1,16 @@
-# Builds a container image from a Talaria carry stack of the Hermes fork and
-# publishes it to GHCR. This branch (talaria/ci) is the fork's default branch
-# only so that this dispatch-only workflow can be found; it shares no history
-# with upstream. main keeps syncing from NousResearch/hermes-agent.
+# Builds a multi-arch (linux/amd64 + linux/arm64) container image from a
+# Talaria carry stack of the Hermes fork and publishes it to GHCR. This branch
+# (talaria/ci) is the fork's default branch only so that this dispatch-only
+# workflow can be found; it shares no history with upstream. main keeps
+# syncing from NousResearch/hermes-agent.
 #
 #   gh workflow run build-stack.yml -R scottatron/hermes-agent -f ref=talaria/2026-12-09/HEAD
 #
 # Tags: ghcr.io/scottatron/hermes-agent:<full sha>, :<7-char sha>, and for
 # talaria/YYYY-MM-DD[/HEAD] refs also :talaria-YYYY-MM-DD (moves on rebuild).
+#
+# Each architecture builds natively on its own free GitHub-hosted runner and
+# pushes by digest; the merge job then stitches one tagged manifest list.
 name: Build stack image
 
 on:
@@ -33,21 +37,22 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  build:
-    name: Build ${{ inputs.ref }}
+  # Pin the ref to one commit so both architectures build the same tree even
+  # if the branch moves mid-run.
+  resolve:
+    name: Resolve ${{ inputs.ref }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.rev.outputs.sha }}
+      short: ${{ steps.rev.outputs.short }}
+      stack_tag: ${{ steps.rev.outputs.stack_tag }}
     steps:
-      - name: Check out the stack
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-          # The install stamp's dev version is the distance from the highest
-          # reachable release tag, so it needs ancestry and tags.
-          fetch-depth: 0
-
-      - name: Resolve commit and stack tag
-        id: rev
+          fetch-depth: 1
+      - id: rev
         env:
           REF: ${{ inputs.ref }}
         run: |
@@ -55,12 +60,33 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=${sha::7}" >> "$GITHUB_OUTPUT"
           # Image tags cannot contain '/', so talaria/2026-12-09/HEAD (or
-          # talaria/2026-12-09) is tagged talaria-2026-12-09. The tag moves if
-          # that stack is rebuilt; the sha tags never do. Other refs get none.
+          # talaria/2026-12-09) is tagged talaria-2026-12-09. Other refs get none.
           if [[ "$REF" =~ ^(refs/heads/)?talaria/([0-9]{4}-[0-9]{2}-[0-9]{2})(/HEAD)?$ ]]; then
             echo "stack_tag=talaria-${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
           fi
           echo "Building $sha from $REF" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out the stack
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          # The install stamp's dev version is the distance from the highest
+          # reachable release tag, so it needs ancestry and tags.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -69,7 +95,7 @@ jobs:
       # Same stamp upstream's docker.yml writes (the Dockerfile copies it in).
       - name: Write install stamp
         env:
-          SHA: ${{ steps.rev.outputs.sha }}
+          SHA: ${{ needs.resolve.outputs.sha }}
           # Without --branch the script reads GITHUB_REF_NAME, which is the
           # dispatching branch (talaria/ci), not the stack that was built.
           STACK_REF: ${{ inputs.ref }}
@@ -107,31 +133,76 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64
-          push: ${{ inputs.push }}
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             HERMES_BOT_DESKTOP=0
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.rev.outputs.sha }}
-            ${{ env.IMAGE }}:${{ steps.rev.outputs.short }}
-            ${{ steps.rev.outputs.stack_tag && format('{0}:{1}', env.IMAGE, steps.rev.outputs.stack_tag) || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
             haus.tron.talaria.stack-ref=${{ inputs.ref }}
-          cache-from: type=gha,scope=stack-amd64
-          cache-to: type=gha,mode=max,scope=stack-amd64
+          outputs: ${{ inputs.push && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=stack-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=stack-${{ matrix.arch }}
 
-      - name: Summary
+      - name: Export digest
         if: inputs.push
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.push
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish manifest
+    needs: [resolve, build]
+    if: inputs.push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          SHORT: ${{ needs.resolve.outputs.short }}
+          STACK_TAG: ${{ needs.resolve.outputs.stack_tag }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$IMAGE:$SHA" -t "$IMAGE:$SHORT")
+          [ -n "$STACK_TAG" ] && tags+=(-t "$IMAGE:$STACK_TAG")
+          docker buildx imagetools create "${tags[@]}" $(printf "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:$SHA"
           {
-            echo "Pushed \`${IMAGE}:${{ steps.rev.outputs.short }}\`"
-            echo "Digest \`${{ steps.build.outputs.digest }}\`"
+            echo "Pushed \`$IMAGE:$SHORT\`${STACK_TAG:+ and \`$IMAGE:$STACK_TAG\`}"
+            echo
+            echo '```'
+            docker buildx imagetools inspect "$IMAGE:$SHA" | head -20
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
