@@ -61,9 +61,12 @@ jobs:
       - name: Write install stamp
         env:
           SHA: ${{ steps.rev.outputs.sha }}
+          # Without --branch the script reads GITHUB_REF_NAME, which is the
+          # dispatching branch (talaria/ci), not the stack that was built.
+          STACK_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          identity=(--commit "$SHA")
+          identity=(--commit "$SHA" --branch "$STACK_REF")
           display="$(python3 -m scripts.releases.distance || true)"
           if [ -n "$display" ]; then
             base="${display%%+*}"
