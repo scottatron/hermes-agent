@@ -1,0 +1,124 @@
+# Builds a container image from a Talaria carry stack of the Hermes fork and
+# publishes it to GHCR. This branch (talaria/ci) is the fork's default branch
+# only so that this dispatch-only workflow can be found; it shares no history
+# with upstream. main keeps syncing from NousResearch/hermes-agent.
+#
+#   gh workflow run build-stack.yml -R scottatron/hermes-agent -f ref=talaria/2026-12-09/HEAD
+#
+# Tags: ghcr.io/scottatron/hermes-agent:<full sha> and :<7-char sha>.
+name: Build stack image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Stack branch, tag or commit to build (e.g. talaria/2026-12-09/HEAD)
+        required: true
+        type: string
+      push:
+        description: Push the image to GHCR (off = build only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-stack-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: Build ${{ inputs.ref }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the stack
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          # The install stamp's dev version is the distance from the highest
+          # reachable release tag, so it needs ancestry and tags.
+          fetch-depth: 0
+
+      - name: Resolve commit
+        id: rev
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha::7}" >> "$GITHUB_OUTPUT"
+          echo "Building $sha from ${{ inputs.ref }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # Same stamp upstream's docker.yml writes (the Dockerfile copies it in).
+      - name: Write install stamp
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          set -euo pipefail
+          identity=(--commit "$SHA")
+          display="$(python3 -m scripts.releases.distance || true)"
+          if [ -n "$display" ]; then
+            base="${display%%+*}"
+            development="${display#*+}"
+            case "$development" in
+              "$display") distance=0 ;;
+              [0-9]*) distance="${development%%.*}" ;;
+              *) distance=0 ;;
+            esac
+            identity+=(--base-version "$base" --display-version "$display" --distance "$distance")
+          fi
+          python3 scripts/write_install_stamp.py --output install-stamp.json \
+            --distribution docker --update-mechanism external --source ci "${identity[@]}"
+
+      - name: Reject profile exports in the build context
+        run: python3 scripts/ci/check_profile_archive_boundary.py
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: inputs.push
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          build-args: |
+            HERMES_BOT_DESKTOP=0
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.rev.outputs.sha }}
+            ${{ env.IMAGE }}:${{ steps.rev.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
+            haus.tron.talaria.stack-ref=${{ inputs.ref }}
+          cache-from: type=gha,scope=stack-amd64
+          cache-to: type=gha,mode=max,scope=stack-amd64
+
+      - name: Summary
+        if: inputs.push
+        run: |
+          {
+            echo "Pushed \`${IMAGE}:${{ steps.rev.outputs.short }}\`"
+            echo "Digest \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
