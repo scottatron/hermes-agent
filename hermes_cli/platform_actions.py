@@ -277,12 +277,20 @@ class PlatformActions:
                     restored = SessionSource(**values)
                     runner = _gateway_runner_ref()
                     resolver = getattr(runner, "_delivery_adapter_for", None) if runner is not None else None
-                    adapter = resolver(restored) if callable(resolver) else None
+                    named_bots = _slack_route_bot_profiles(runner, restored)
+                    if named_bots:
+                        adapter = None
+                        if len(named_bots) == 1:
+                            bot = next(iter(named_bots))
+                            adapter = runner._profile_adapters_map().get(bot, {}).get(Platform.SLACK)
+                    else:
+                        adapter = resolver(restored) if callable(resolver) else None
                     if adapter is None:
                         result = _err("adapter_not_registered", "no Slack delivery adapter for source")
                     elif getattr(getattr(adapter, "platform", None), "value", None) != "slack":
                         result = _err("adapter_not_registered", "resolved adapter is not Slack")
-                    elif not _slack_adapter_authorized(runner, adapter, restored, profile, Platform.SLACK):
+                    elif not _slack_adapter_authorized(
+                            runner, adapter, restored, profile, Platform.SLACK, named_bots):
                         result = _err("adapter_not_registered", "Slack adapter does not own this source")
                     elif not bool(getattr(adapter, "is_connected", False)):
                         result = _err("adapter_disconnected", "Slack adapter is not connected")
@@ -314,7 +322,7 @@ class PlatformActions:
         )
 
 
-def _slack_adapter_authorized(runner, adapter, source, profile, platform) -> bool:
+def _slack_adapter_authorized(runner, adapter, source, profile, platform, named_bots) -> bool:
     """Prove adapter ownership or exact destination routing before use of a shared bot."""
     owns = getattr(runner, "_owning_profile", None)
     if not callable(owns):
@@ -323,6 +331,8 @@ def _slack_adapter_authorized(runner, adapter, source, profile, platform) -> boo
         registered, owner = owns(adapter, platform)
         if not registered:
             return False
+        if named_bots:
+            return named_bots == {owner}
         if owner == profile:
             return True
         primary_profile = getattr(runner, "_primary_profile_name", None) or "default"
@@ -335,3 +345,22 @@ def _slack_adapter_authorized(runner, adapter, source, profile, platform) -> boo
     except Exception:
         logger.debug("platform_actions: Slack adapter ownership check failed", exc_info=True)
         return False
+
+
+def _slack_route_bot_profiles(runner, source) -> set[str]:
+    """Find named bots whose winning inbound route binds this source to the caller."""
+    routes = getattr(getattr(runner, "config", None), "profile_routes", ())
+    if not routes:
+        return set()
+
+    from gateway.profile_routing import match_profile_route
+    candidates = {route.bot_profile for route in routes if route.enabled and route.bot_profile}
+    matched = set()
+    for bot in candidates:
+        route = match_profile_route(
+            routes, "slack", guild_id=source.scope_id, chat_id=source.chat_id,
+            thread_id=source.thread_id, user_id=source.user_id, adapter_profile=bot,
+        )
+        if route is not None and route.profile == source.profile:
+            matched.add(bot)
+    return matched
