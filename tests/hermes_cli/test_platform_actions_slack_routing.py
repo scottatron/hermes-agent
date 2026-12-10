@@ -117,3 +117,24 @@ def test_owned_secondary_uses_its_own_workspace_client(routing):
     assert result["ok"] is True
     own.reactions_add.assert_awaited_once()
     clients["T1"].reactions_add.assert_not_awaited()
+
+
+def test_named_bot_delivers_only_for_its_matching_route(routing):
+    runner, _, primary_clients, action = routing
+    wonsley = SimpleNamespace(reactions_add=AsyncMock())
+    runner._profile_adapters["wonsley"] = {Platform.SLACK: SimpleNamespace(
+        platform=Platform.SLACK, is_connected=True, _team_clients={"T1": wonsley})}
+    runner.config.profile_routes[0] = replace(
+        runner.config.profile_routes[0], bot_profile="wonsley", thread_id="100.001")
+
+    for changes in ({"user_id": "other"}, {"thread_id": "other"}, {"scope_id": "T2"}):
+        denied = asyncio.run(action.add_reaction(
+            "slack", "C1", "100.002", "eyes", source=snapshot(**changes)))
+        assert denied["ok"] is False
+    result = asyncio.run(action.add_reaction(
+        "slack", "C1", "100.002", "eyes", source=snapshot()))
+
+    assert result["ok"] is True
+    wonsley.reactions_add.assert_awaited_once_with(
+        channel="C1", timestamp="100.002", name="eyes")
+    primary_clients["T1"].reactions_add.assert_not_awaited()
