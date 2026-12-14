@@ -491,6 +491,8 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     model = params.get('model')
     if 'model' in params and (not isinstance(model, str) or not model.strip()):
         _refuse('model', 'must be a non-empty string')
+    terminal = build_profile_terminal_scope(get_hermes_home()) if profile_terminal else default_terminal_scope()
+    host_cwd = terminal_uses_host_cwd(terminal)
     cwd_named = 'cwd' in params
     cwd = params['cwd'] if cwd_named else str(resolve_agent_cwd())
     if params.get('cwd_explicit') is False and cwd_named:
@@ -498,9 +500,11 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
             _refuse('cwd', 'must be an absolute path to an existing directory')
         if (profile_cwd := _profile_workspace_cwd(get_hermes_home())) is not None:
             cwd = profile_cwd
-        elif not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+        elif not Path(cwd).is_absolute() or (host_cwd and not Path(cwd).is_dir()):
             cwd, cwd_named = str(resolve_agent_cwd()), False
-    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+    # A remote terminal resolves this path in its own filesystem. Check directory existence only
+    # when the selected backend will run against the gateway's host filesystem.
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or (host_cwd and not Path(cwd).is_dir()):
         _refuse('cwd', 'must be an absolute path to an existing directory')
     row_cwd = params.get('row_cwd')
     if 'row_cwd' in params and (not isinstance(row_cwd, str) or (row_cwd and not Path(row_cwd).is_absolute())):
@@ -530,10 +534,9 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     named = workspace_posture and source != 'tool' and cwd_named and 'toolsets' not in params
     coding_posture = named and _in_coding_workspace(config, source, cwd)
     enabled = _resolve_toolsets(params, config, source, safe_mode, coding_posture, bypass=ignore_user_config)
-    terminal = build_profile_terminal_scope(get_hermes_home()) if profile_terminal else default_terminal_scope()
     # The client's launch folder is a path on THIS host: a remote or container backend keeps its own
     # configured cwd unless the user picked this folder for the session.
-    if params.get('cwd_explicit') is True or terminal_uses_host_cwd(terminal):
+    if params.get('cwd_explicit') is True or host_cwd:
         terminal['TERMINAL_CWD'] = cwd
     client_env = rules = None
     if 'client_env' in params:
@@ -1300,10 +1303,14 @@ def policy_for_source(runner, source):
 
 
 def workspace_ready(policy) -> bool:
-    """Readiness, not structure: a removed workspace keeps the chat readable and movable, but no
-    turn runs in a missing directory. A cwd spelled for another OS restores (the receipt records where the
-    session was made) but is never ready here: on Windows ``/Users/x`` would resolve against the current
-    drive and bind a folder the session never named."""
+    """Check gateway filesystem readiness for sessions that use a host workspace.
+
+    Remote terminals resolve their working directory in the backend. Host paths must be
+    absolute on this OS so recovery cannot bind a different directory than the session named.
+    """
+    terminal = json.loads(policy.terminal_json)
+    if not terminal_uses_host_cwd(terminal):
+        return _stored_cwd_is_absolute(policy.cwd)
     cwd = Path(policy.cwd)
     return cwd.is_absolute() and cwd.is_dir()
 
